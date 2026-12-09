@@ -23,6 +23,12 @@
 #include "pio_usb_configuration.h"
 #include "pio_usb_ll.h"
 #include "usb_crc.h"
+#if defined(USB_PACKET_CAPTURE_DEBUG) && USB_PACKET_CAPTURE_DEBUG
+#include "usb_capture.h"
+#define USB_CAPTURE_SEQUENCE_START(pp) usb_capture_sequence_start((pp)->low_speed)
+#else
+#define USB_CAPTURE_SEQUENCE_START(pp) ((void)0)
+#endif
 
 #define UNUSED_PARAMETER(x) (void)x
 
@@ -171,6 +177,11 @@ void __no_inline_not_in_flash_func(pio_usb_bus_send_token)(pio_port_t *pp,
                                                            uint8_t token,
                                                            uint8_t addr,
                                                            uint8_t ep_num) {
+
+  /* SOF uses pio_usb_bus_usb_transfer() directly. This path is only used for
+   * IN/OUT/SETUP transactions, so an armed monitor starts on the first
+   * non-SOF host communication sequence. */
+  USB_CAPTURE_SEQUENCE_START(pp);
 
   uint8_t packet[4] = {USB_SYNC, token, 0, 0};
   uint16_t dat = ((uint16_t)(ep_num & 0xf) << 7) | (addr & 0x7f);
@@ -327,15 +338,10 @@ static __always_inline void tx_disarm_ack(pio_port_t *pp) {
 
 static int __no_inline_not_in_flash_func(receive_packet_and_handshake)(
     pio_port_t *pp, uint8_t handshake, uint16_t max_payload, bool arm_ack) {
+  // A valid DATA payload followed by its CRC leaves this residue.
+  const uint16_t crc16_usb_residue = 0xb001;
   uint16_t crc = 0xffff;
-  uint16_t crc_prev = 0xffff;
-  uint16_t crc_prev2 = 0xffff;
-  uint16_t crc_receive = 0xffff;
-  bool crc_match = false;
   const uint16_t rx_buf_len = sizeof(pp->usb_rx_buffer) / sizeof(pp->usb_rx_buffer[0]);
-  // idx keeps counting past rx_buf_len (only the store is bounds checked, so
-  // the CRC keeps rolling). Unsigned so that if it ever wraps it indexes back
-  // into the buffer instead of going negative and writing below it.
   uint16_t idx = 0;
   if (max_payload > rx_buf_len - 4) {
     return -1;
@@ -363,7 +369,8 @@ static int __no_inline_not_in_flash_func(receive_packet_and_handshake)(
 
   // Timing Critical: use local variable to reduce de-reference
   PIO pio_usb_rx = pp->pio_usb_rx;
-  uint sm_rx =  pp->sm_rx;
+  uint sm_rx = pp->sm_rx;
+  uint32_t const rx_empty_mask = 1u << (PIO_FSTAT_RXEMPTY_LSB + sm_rx);
   uint8_t *usb_rx_buffer = pp->usb_rx_buffer;
 
   // Timeout in seven microseconds. That is enough time to receive one byte at low speed.
@@ -376,7 +383,7 @@ static int __no_inline_not_in_flash_func(receive_packet_and_handshake)(
   // 1200 us leaves margin.
   uint32_t rx_start = start;
   while (1) {
-    if (pio_sm_get_rx_fifo_level(pio_usb_rx, sm_rx)) {
+    if (!(pio_usb_rx->fstat & rx_empty_mask)) {
       uint8_t data = pio_sm_get(pio_usb_rx, sm_rx) >> 24;
       if (idx >= max_packet_len) {
         // Oversize packet: give up before any handshake, so the device
@@ -387,14 +394,10 @@ static int __no_inline_not_in_flash_func(receive_packet_and_handshake)(
       start = get_time_us_32(); // reset timeout when a byte is received
 
       if (idx >= 2) {
-        crc_prev2 = crc_prev;
-        crc_prev = crc;
         crc = update_usb_crc16(crc, data);
-        crc_receive = (crc_receive >> 8) | (data << 8);
-        crc_match = ((crc_receive ^ 0xffff) == crc_prev2);
       }
       idx++;
-      ack_ready = armed && crc_match && idx >= 4 && idx <= rx_buf_len;
+      ack_ready = armed && (crc == crc16_usb_residue) && idx >= 4 && idx <= rx_buf_len;
     } else if ((pio_usb_rx->irq & IRQ_RX_COMP_MASK) != 0) {
       if (pio_sm_get_rx_fifo_level(pio_usb_rx, sm_rx)) {
         continue; // a byte landed after the check above: read it first
@@ -404,7 +407,7 @@ static int __no_inline_not_in_flash_func(receive_packet_and_handshake)(
         tx_fire_ack(pp);
         return idx - 4;
       }
-      bool const packet_ok = idx >= 4 && idx <= rx_buf_len && crc_match;
+      bool const packet_ok = idx >= 4 && idx <= rx_buf_len && (crc == crc16_usb_residue);
       if (handshake == USB_PID_ACK && !waited_late && !packet_ok && idx >= 3) {
         // The EOP detector runs in its own state machine and can flag SE0
         // before the NRZI decoder has pushed the last byte. Give the decoder
@@ -491,7 +494,7 @@ static int __no_inline_not_in_flash_func(receive_packet_and_handshake)(
         }
       } else if (handshake == 0) {
         // Isochronous: no handshake is sent
-        if (idx >= 4 && idx <= rx_buf_len && crc_match) {
+        if (idx >= 4 && idx <= rx_buf_len && (crc == crc16_usb_residue)) {
           return idx - 4;
         }
       } else if (handshake == USB_PID_NAK) {
