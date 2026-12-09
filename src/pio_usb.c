@@ -400,6 +400,24 @@ static void configure_tx_channel(uint8_t ch, PIO pio, uint sm) {
   dma_channel_set_write_addr(ch, &pio->txf[sm], false);
 }
 
+#if defined(PICO_PIO_USE_GPIO_BASE) && PICO_PIO_USE_GPIO_BASE
+static bool usb_pins_fit(PIO pio, uint dp, uint dm) {
+  uint base = pio_get_gpio_base(pio);
+  return dp >= base && dp < base + 32 && dm >= base && dm < base + 32;
+}
+
+static void configure_gpio_base(PIO pio, uint dp, uint dm) {
+  // A previous user can leave an idle PIO at base 16. Preserve either base
+  // when both pins are in the overlapping GPIO16-31 range.
+  if (!usb_pins_fit(pio, dp, dm)) {
+    uint base = (dp >= 32 || dm >= 32) ? 16 : 0;
+    if (pio_set_gpio_base(pio, base) != PICO_OK) {
+      panic("PIO USB: GPIO base in use");
+    }
+  }
+}
+#endif
+
 static void apply_config(pio_port_t *pp, const pio_usb_configuration_t *c,
                          root_port_t *port) {
   pp->pio_usb_tx = pio_get_instance(c->pio_tx_num);
@@ -410,28 +428,21 @@ static void apply_config(pio_port_t *pp, const pio_usb_configuration_t *c,
   pp->sm_eop = c->sm_eop;
   port->pin_dp = c->pin_dp;
 
-  uint highest_pin;
   if (c->pinout == PIO_USB_PINOUT_DPDM) {
     port->pin_dm = c->pin_dp + 1;
-    highest_pin = port->pin_dm;
     pp->fs_tx_program = &usb_tx_dpdm_program;
     pp->fs_tx_pre_program = &usb_tx_pre_dpdm_program;
     pp->ls_tx_program = &usb_tx_dmdp_program;
   } else {
     port->pin_dm = c->pin_dp - 1;
-    highest_pin = port->pin_dp;
     pp->fs_tx_program = &usb_tx_dmdp_program;
     pp->fs_tx_pre_program = &usb_tx_pre_dmdp_program;
     pp->ls_tx_program = &usb_tx_dpdm_program;
   }
 
-#if defined(PICO_PIO_USE_GPIO_BASE) && PICO_PIO_USE_GPIO_BASE+0
-  if (highest_pin > 32) {
-    pio_set_gpio_base(pp->pio_usb_tx, 16);
-    pio_set_gpio_base(pp->pio_usb_rx, 16);
-  }
-#else
-  (void)highest_pin;
+#if defined(PICO_PIO_USE_GPIO_BASE) && PICO_PIO_USE_GPIO_BASE
+  configure_gpio_base(pp->pio_usb_tx, port->pin_dp, port->pin_dm);
+  configure_gpio_base(pp->pio_usb_rx, port->pin_dp, port->pin_dm);
 #endif
 
   port->pinout = c->pinout;
@@ -688,16 +699,20 @@ void __no_inline_not_in_flash_func(pio_usb_ll_transfer_complete)(
 }
 
 int pio_usb_host_add_port(uint8_t pin_dp, PIO_USB_PINOUT pinout) {
+  uint8_t pin_dm = pinout == PIO_USB_PINOUT_DPDM ? pin_dp + 1 : pin_dp - 1;
+#if defined(PICO_PIO_USE_GPIO_BASE) && PICO_PIO_USE_GPIO_BASE
+  // Additional ports share the running host's TX and RX state machines.
+  if (!usb_pins_fit(pio_port[0].pio_usb_tx, pin_dp, pin_dm) ||
+      !usb_pins_fit(pio_port[0].pio_usb_rx, pin_dp, pin_dm)) {
+    return -1;
+  }
+#endif
   for (int idx = 0; idx < PIO_USB_ROOT_PORT_CNT; idx++) {
     root_port_t *root = PIO_USB_ROOT_PORT(idx);
     if (!root->initialized) {
       root->pin_dp = pin_dp;
 
-      if (pinout == PIO_USB_PINOUT_DPDM) {
-        root->pin_dm = pin_dp + 1;
-      } else {
-        root->pin_dm = pin_dp - 1;
-      }
+      root->pin_dm = pin_dm;
       root->pinout = pinout;
 
       gpio_pull_down(pin_dp);
